@@ -37,6 +37,14 @@ public class NavService extends Service implements LocationListener, SensorEvent
     private boolean calculating,active,failed; private int generation,mode,size,offCount,arrivalCount; private long lastRequest; private int alerted=-1;
     private LocationManager lm; private WindowManager wm; private LinearLayout overlay; private TextView primary,secondary; private Route.Point destination; private Location fix; private Route route; private double progress; private boolean initial=true; private String destName=""; private WindowManager.LayoutParams layout;
     private TextView direction, accuracyLabel;
+    private LinearLayout addressLabels, navigationTop;
+    private TextView addressView;
+    private ViewGroup.LayoutParams normalLabelParams;
+    private final ExecutorService addressWorker = Executors.newSingleThreadExecutor();
+    private boolean addressShowing, addressPending;
+    private int addressRequest;
+    private String addressCopy;
+    private final Runnable hideAddress = this::restoreNavigation;
     private SensorManager sensorManager;
     private Sensor orientationSensor;
     private final float[] deviceMatrix = new float[9];
@@ -60,7 +68,7 @@ public class NavService extends Service implements LocationListener, SensorEvent
     int dp(float n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
     @Override public IBinder onBind(Intent i){return null;}
     @Override public int onStartCommand(Intent i,int flags,int id){if(i==null||"STOP".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
-        try{generation++;active=true;calculating=false;failed=false;route=null;fix=null;initial=true;progress=0;offCount=arrivalCount=0;alerted=-1;lastRequest=0;destination=new Route.Point(i.getDoubleExtra("lat",Double.NaN),i.getDoubleExtra("lon",Double.NaN));destName=i.getStringExtra("name");mode=i.getIntExtra("mode",0);size=i.getIntExtra("size",1);
+        try{restoreNavigation();generation++;active=true;calculating=false;failed=false;route=null;fix=null;initial=true;progress=0;offCount=arrivalCount=0;alerted=-1;lastRequest=0;destination=new Route.Point(i.getDoubleExtra("lat",Double.NaN),i.getDoubleExtra("lon",Double.NaN));destName=i.getStringExtra("name");mode=i.getIntExtra("mode",0);size=i.getIntExtra("size",1);
             NotificationManager nm=getSystemService(NotificationManager.class);nm.createNotificationChannel(new NotificationChannel(CHANNEL,"ナビ案内",NotificationManager.IMPORTANCE_LOW));PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);PendingIntent stop=PendingIntent.getService(this,1,new Intent(this,NavService.class).setAction("STOP"),PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT);
             Notification notification=new Notification.Builder(this,CHANNEL).setSmallIcon(com.shinpstudio.navoverlay.R.drawable.ic_nav).setContentTitle("オフラインナビ動作中").setContentText("端末の位置情報で案内しています").setContentIntent(open).addAction(new Notification.Action.Builder((android.graphics.drawable.Icon)null,"終了",stop).build()).setOngoing(true).build();startForeground(1,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
             createOverlay();
@@ -267,10 +275,149 @@ public class NavService extends Service implements LocationListener, SensorEvent
         accuracyLabel.setTextColor(0xFFFFC56D);
         top.addView(accuracyLabel);
         labels.addView(top);
-        primary=new TextView(this);primary.setTextColor(Color.WHITE);primary.setTextSize(size==0?17:size==2?26:21);primary.setTypeface(null,Typeface.BOLD);secondary=new TextView(this);secondary.setTextColor(0xFFD2E4DA);secondary.setTextSize(size==0?11:size==2?16:13);labels.addView(primary);labels.addView(secondary);overlay.addView(labels);TextView close=new TextView(this);close.setText("×");close.setTextSize(25);close.setTextColor(Color.WHITE);close.setGravity(Gravity.CENTER);close.setContentDescription("ナビを終了");overlay.addView(close,new LinearLayout.LayoutParams(dp(42),dp(48)));close.setOnClickListener(v->stopSelf());
+        addressLabels = labels;
+        navigationTop = top;
+        primary=new TextView(this);primary.setTextColor(Color.WHITE);primary.setTextSize(size==0?17:size==2?26:21);primary.setTypeface(null,Typeface.BOLD);secondary=new TextView(this);secondary.setTextColor(0xFFD2E4DA);secondary.setTextSize(size==0?11:size==2?16:13);labels.addView(primary);labels.addView(secondary);
+        addressView = new TextView(this);
+        addressView.setTextColor(Color.WHITE);
+        addressView.setGravity(Gravity.CENTER_VERTICAL);
+        addressView.setMaxLines(3);
+        addressView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        addressView.setAutoSizeTextTypeUniformWithConfiguration(9, size == 0 ? 17 : size == 2 ? 26 : 21, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+        addressView.setVisibility(View.GONE);
+        labels.addView(addressView, new LinearLayout.LayoutParams(-1, -1));
+        overlay.addView(labels);TextView close=new TextView(this);close.setText("×");close.setTextSize(25);close.setTextColor(Color.WHITE);close.setGravity(Gravity.CENTER);close.setContentDescription("ナビを終了");overlay.addView(close,new LinearLayout.LayoutParams(dp(42),dp(48)));close.setOnClickListener(v->stopSelf());
         layout=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);layout.gravity=Gravity.TOP|Gravity.LEFT;var prefs=getSharedPreferences("nav",0);layout.x=prefs.getInt("x",dp(12));layout.y=prefs.getInt("y",dp(48));wm.addView(overlay,layout);
-        labels.setOnTouchListener(new View.OnTouchListener(){float sx,sy;int ox,oy;boolean moving;public boolean onTouch(View v,MotionEvent e){switch(e.getActionMasked()){case MotionEvent.ACTION_DOWN:sx=e.getRawX();sy=e.getRawY();ox=layout.x;oy=layout.y;moving=false;return true;case MotionEvent.ACTION_MOVE:int dx=(int)(e.getRawX()-sx),dy=(int)(e.getRawY()-sy);if(Math.abs(dx)+Math.abs(dy)>dp(6))moving=true;if(moving){layout.x=Math.max(0,Math.min(getResources().getDisplayMetrics().widthPixels-overlay.getWidth(),ox+dx));layout.y=Math.max(0,Math.min(getResources().getDisplayMetrics().heightPixels-overlay.getHeight()-dp(64),oy+dy));wm.updateViewLayout(overlay,layout);}return true;case MotionEvent.ACTION_UP:if(moving)prefs.edit().putInt("x",layout.x).putInt("y",layout.y).apply();else if(failed){failed=false;calculate();}return true;case MotionEvent.ACTION_CANCEL:return true;}return false;}});
+        labels.setOnTouchListener(new View.OnTouchListener(){float sx,sy;int ox,oy;boolean moving;public boolean onTouch(View v,MotionEvent e){switch(e.getActionMasked()){case MotionEvent.ACTION_DOWN:sx=e.getRawX();sy=e.getRawY();ox=layout.x;oy=layout.y;moving=false;return true;case MotionEvent.ACTION_MOVE:int dx=(int)(e.getRawX()-sx),dy=(int)(e.getRawY()-sy);if(Math.abs(dx)+Math.abs(dy)>dp(6))moving=true;if(moving){layout.x=Math.max(0,Math.min(getResources().getDisplayMetrics().widthPixels-overlay.getWidth(),ox+dx));layout.y=Math.max(0,Math.min(getResources().getDisplayMetrics().heightPixels-overlay.getHeight()-dp(64),oy+dy));wm.updateViewLayout(overlay,layout);}return true;case MotionEvent.ACTION_UP:if(moving)prefs.edit().putInt("x",layout.x).putInt("y",layout.y).apply();else {onLabelsTap();}return true;case MotionEvent.ACTION_CANCEL:return true;}return false;}});
     }
+    private void onLabelsTap() {
+        if (!active) return;
+        if (addressShowing) {
+            if (addressCopy != null) {
+                ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                if (clipboard != null) {
+                    ClipData clip = ClipData.newPlainText("現在地", addressCopy);
+                    // Mark the current location as sensitive so Android hides its clipboard preview.
+                    PersistableBundle extras = new PersistableBundle();
+                    extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
+                    clip.getDescription().setExtras(extras);
+                    clipboard.setPrimaryClip(clip);
+                    if (Build.VERSION.SDK_INT < 33)
+                        Toast.makeText(this, "現在地をコピーしました", Toast.LENGTH_SHORT).show();
+                    restoreNavigation();
+                }
+            } else if (!addressPending) {
+                restoreNavigation();
+            }
+            return;
+        }
+        // Preserve the original tap-to-retry behavior.
+        if (failed) { failed = false; calculate(); }
+        showCurrentAddress();
+    }
+
+    private void showCurrentAddress() {
+        if (addressLabels == null || addressLabels.getWidth() <= 0 || addressLabels.getHeight() <= 0) return;
+        addressShowing = true;
+        addressPending = false;
+        addressCopy = null;
+        final int request = ++addressRequest;
+        normalLabelParams = addressLabels.getLayoutParams();
+        addressLabels.setLayoutParams(new LinearLayout.LayoutParams(
+            addressLabels.getWidth(), addressLabels.getHeight()));
+        navigationTop.setVisibility(View.GONE);
+        primary.setVisibility(View.GONE);
+        secondary.setVisibility(View.GONE);
+        addressView.setVisibility(View.VISIBLE);
+
+        // Never display a stale location as the current address.
+        if (lm == null || !lm.isLocationEnabled() || !isFresh(fix, MAX_FIX_AGE_NS)) {
+            addressView.setText("現在地\nGPS測位待ち");
+            scheduleAddressHide();
+            return;
+        }
+        final Location snapshot = new Location(fix);
+        final String coordinates = String.format(java.util.Locale.US, "%.6f, %.6f",
+            snapshot.getLatitude(), snapshot.getLongitude());
+        addressPending = true;
+        addressView.setText("現在地\n住所を取得中…");
+        // Limit the wait even if the platform geocoder does not respond.
+        ui.postDelayed(() -> {
+            if (addressShowing && addressPending && request == addressRequest)
+                finishAddress(request, coordinates, true);
+        }, 5000);
+
+        if (!Geocoder.isPresent()) {
+            finishAddress(request, coordinates, true);
+            return;
+        }
+        Geocoder geocoder = new Geocoder(this, java.util.Locale.JAPAN);
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                geocoder.getFromLocation(snapshot.getLatitude(), snapshot.getLongitude(), 1,
+                    new Geocoder.GeocodeListener() {
+                        @Override public void onGeocode(List<Address> addresses) {
+                            postAddress(request, addresses, coordinates);
+                        }
+                        @Override public void onError(String message) {
+                            ui.post(() -> finishAddress(request, coordinates, true));
+                        }
+                    });
+            } catch (RuntimeException e) {
+                finishAddress(request, coordinates, true);
+            }
+        } else {
+            addressWorker.execute(() -> {
+                try {
+                    postAddress(request, geocoder.getFromLocation(snapshot.getLatitude(),
+                        snapshot.getLongitude(), 1), coordinates);
+                } catch (Exception e) {
+                    ui.post(() -> finishAddress(request, coordinates, true));
+                }
+            });
+        }
+    }
+
+    private void postAddress(int request, List<Address> addresses, String coordinates) {
+        String line = addresses == null || addresses.isEmpty() ? null : addresses.get(0).getAddressLine(0);
+        if (line != null) {
+            // Android may return a leading country name for a Japanese address.
+            line = line.trim().replaceFirst("^日本[、,\\s]*", "").trim();
+        }
+        final boolean fallback = line == null || line.isBlank();
+        final String value = fallback ? coordinates : line;
+        ui.post(() -> finishAddress(request, value, fallback));
+    }
+
+    private void finishAddress(int request, String value, boolean fallback) {
+        if (!active || !addressShowing || !addressPending || request != addressRequest) return;
+        addressPending = false;
+        addressCopy = value;
+        addressView.setText((fallback ? "現在地（座標）" : "現在地") + "\n" + value + "\nタップでコピー");
+        scheduleAddressHide();
+    }
+
+    private void scheduleAddressHide() {
+        ui.removeCallbacks(hideAddress);
+        ui.postDelayed(hideAddress, 5000);
+    }
+
+    private void restoreNavigation() {
+        ui.removeCallbacks(hideAddress);
+        ++addressRequest;
+        if (!addressShowing) return;
+        addressShowing = false;
+        addressPending = false;
+        addressCopy = null;
+        addressView.setVisibility(View.GONE);
+        navigationTop.setVisibility(View.VISIBLE);
+        primary.setVisibility(View.VISIBLE);
+        secondary.setVisibility(View.VISIBLE);
+        if (normalLabelParams != null) addressLabels.setLayoutParams(normalLabelParams);
+        normalLabelParams = null;
+        refreshDirection();
+    }
+
     private void show(String title, String detail) { show(title, detail, Double.NaN); }
 
     private void show(String title, String detail, double bearing) {
@@ -334,5 +481,5 @@ public class NavService extends Service implements LocationListener, SensorEvent
         refreshFix();
     }
     @Override public void onProviderDisabled(String provider) { latestFixes.remove(provider); refreshFix(); }
-    @Override public void onDestroy(){active=false;generation++;if(sensorManager!=null)sensorManager.unregisterListener(this);ui.removeCallbacksAndMessages(null);if(lm!=null)lm.removeUpdates(this);if(overlay!=null)try{wm.removeView(overlay);}catch(Exception ignored){}worker.shutdownNow();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
+    @Override public void onDestroy(){active=false;generation++;restoreNavigation();addressWorker.shutdownNow();if(sensorManager!=null)sensorManager.unregisterListener(this);ui.removeCallbacksAndMessages(null);if(lm!=null)lm.removeUpdates(this);if(overlay!=null)try{wm.removeView(overlay);}catch(Exception ignored){}worker.shutdownNow();stopForeground(STOP_FOREGROUND_REMOVE);super.onDestroy();}
 }
